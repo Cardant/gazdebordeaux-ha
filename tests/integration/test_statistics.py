@@ -1336,6 +1336,46 @@ async def test_a_lone_day_off_keeps_its_daily_read(hass: HomeAssistant) -> None:
     assert _day_total(consumption, second) == pytest.approx(12.0)
 
 
+async def test_days_off_around_a_missing_day_keep_their_daily_reads(hass: HomeAssistant) -> None:
+    # Only consecutive days make a run: a day Life left out splits it
+    api = FakeApi(hourly_start=datetime.now(PARIS).date() - timedelta(days=10), offpeak=OFFPEAK)
+    first, missing, third = _consecutive_days(api, 3)
+    api.curve_kw = {first: 0.625, third: 0.375}
+    data = api.async_get_data
+
+    async def without_a_day(house: str, start: Any, end: Any, scale: str) -> Any:
+        payload = await data(house, start, end, scale)
+        if scale == "month":
+            payload.pop(missing.isoformat(), None)
+        return payload
+
+    api.async_get_data = without_a_day  # type: ignore[method-assign]
+    await _fake_coordinator(hass, api)._insert_statistics("electricity", ELEC)
+
+    days = _days(await _all_rows(hass, CONSUMPTION))
+    assert missing not in days
+    assert len(days[first]) == len(days[third]) == 1
+
+
+async def test_a_run_across_a_contract_change_keeps_its_daily_reads(hass: HomeAssistant) -> None:
+    # A run is priced one way: a base day and a peak / off-peak day stay apart
+    api = FakeApi(hourly_start=datetime.now(PARIS).date() - timedelta(days=10), offpeak=OFFPEAK)
+    first, second = _day_pair(api)
+    api.curve_kw = {first: 0.625, second: 0.375}
+    payload = api.daily_payload
+
+    def base_until_first(day: date) -> dict[str, Any]:
+        if day <= first:
+            return {"kwh": 12.0, "price": DAY_PRICE, "volumeOfEnergy": 0, "ratio": 0}
+        return payload(day)
+
+    api.daily_payload = base_until_first  # type: ignore[method-assign]
+    await _fake_coordinator(hass, api)._insert_statistics("electricity", ELEC)
+
+    days = _days(await _all_rows(hass, CONSUMPTION))
+    assert len(days[first]) == len(days[second]) == 1
+
+
 # ---------- update pace ----------------------------------------------------
 
 

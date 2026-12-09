@@ -934,11 +934,9 @@ def _settle_run(run: list[DayHours], offpeak: OffPeakTimes | None) -> list[Daily
         return []
     hourly = sum(_kwh(hours) for _, hours in run)
     daily = _kwh([d for d, _ in run])
-    if (
-        len(run) > 1
-        and len({d.isHphc for d, _ in run}) == 1
-        and _adds_up(hourly, daily, RUN_TOLERANCE)
-    ):
+    # A lone day never passes: it is in a run for missing its read by more
+    # than DAY_TOLERANCE. Days of two contracts would be priced as one
+    if len({d.isHphc for d, _ in run}) == 1 and _adds_up(hourly, daily, RUN_TOLERANCE):
         _LOGGER.warning(
             "Hourly reads of %s add up to %.3f kWh like their daily reads, but not "
             "day by day (Life spread the days evenly): keeping the hourly reads",
