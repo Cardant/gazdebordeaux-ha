@@ -45,6 +45,7 @@ from .gazdebordeaux import (
     DailyUsageRead,
     Gazdebordeaux,
     HouseDetails,
+    OffPeakTimes,
     TotalUsageRead,
     paris_tz,
 )
@@ -57,6 +58,11 @@ HOURLY_MAX_DAYS = 730
 HOURLY_REQUEST_DELAY = 0.2
 # Hourly data of the last days may not be published yet: wait for it
 HOURLY_GRACE_DAYS = 3
+# The hours of a day may miss its daily read by this share (plus 0.05 kWh)
+DAY_TOLERANCE = 0.1
+# The hours of a run of days that miss theirs must match the run's daily reads
+# far closer: an even spread moves energy between the days, it loses none
+RUN_TOLERANCE = 0.01
 # A month's daily reads may miss its monthly figure by rounding (kWh or EUR)
 MONTH_ROUNDING = 0.05
 # Life publishes each day's reads two days later, during the day
@@ -68,6 +74,9 @@ WAITING_UPDATE_INTERVAL = timedelta(hours=1)
 # Offset of Paris mean time, which pytz's replace() picks: statistics stored
 # before 1.3.0 are dated with it, at hh:51 in Paris time
 _LMT_OFFSET = cast(timedelta, datetime(2000, 1, 1).replace(tzinfo=paris_tz).utcoffset())
+
+# A day's daily read and its hourly reads
+DayHours = tuple[DailyUsageRead, list[DailyUsageRead]]
 
 
 def _is_whole_hour(ts: float) -> bool:
@@ -629,18 +638,24 @@ class GdbCoordinator(DataUpdateCoordinator[dict[str, TotalUsageRead]]):
         """Replace the daily reads the load curve covers by hourly reads.
 
         Monthly points stay as they are. A day whose hours do not add up to
-        its daily read keeps the daily read. A recent day without hours yet
-        stops the import there, so the next update picks it up hour by hour
-        once Enedis has published it.
+        its daily read keeps the daily read, unless the next days miss theirs
+        the other way and the run adds up as a whole: see _settle_run. A
+        recent day without hours yet stops the import there, before such a
+        run, so the next update picks them up hour by hour once Enedis has
+        published that day.
         """
         hourly_from = _first_hourly_day(details.hourly_start)
         offpeak = details.offpeak
         result: list[DailyUsageRead] = []
         recent = datetime.now(paris_tz).date() - timedelta(days=HOURLY_GRACE_DAYS)
+        # Consecutive days whose hours miss their own daily read
+        run: list[DayHours] = []
         requested = False
         for daily in reads:
             day = daily.date.date()
             if daily.monthly or day < hourly_from:
+                result.extend(_settle_run(run, offpeak))
+                run = []
                 result.append(daily)
                 continue
             if requested:
@@ -649,39 +664,23 @@ class GdbCoordinator(DataUpdateCoordinator[dict[str, TotalUsageRead]]):
             hourly = await self.api.async_get_hourly_usage(
                 house, day, daily.amountOfEnergy, offpeak if daily.isHphc else None
             )
+            if not hourly and day >= recent:
+                _LOGGER.debug("No hourly data yet for %s, waiting for it", day)
+                return result
+            if hourly and not _adds_up(_kwh(hourly), daily.amountOfEnergy, DAY_TOLERANCE):
+                if run and day != run[-1][0].date.date() + timedelta(days=1):
+                    result.extend(_settle_run(run, offpeak))
+                    run = []
+                run.append((daily, hourly))
+                continue
+            result.extend(_settle_run(run, offpeak))
+            run = []
             if not hourly:
-                if day >= recent:
-                    _LOGGER.debug("No hourly data yet for %s, waiting for it", day)
-                    break
                 _LOGGER.debug("No hourly data for %s, keeping the daily read", day)
                 result.append(daily)
                 continue
-            energy = sum(r.amountOfEnergy for r in hourly)
-            if abs(energy - daily.amountOfEnergy) > 0.1 * daily.amountOfEnergy + 0.05:
-                _LOGGER.warning(
-                    "Hourly reads of %s add up to %.3f kWh, daily read says %.3f: "
-                    "keeping the daily read",
-                    day,
-                    energy,
-                    daily.amountOfEnergy,
-                )
-                result.append(daily)
-                continue
-            if daily.isHphc and offpeak is not None:
-                _split_peak_offpeak(day, daily, hourly)
-                result.extend(hourly)
-                continue
-            # The hours carry no cost, nor any gas volume: spread the day's by
-            # consumption, or evenly over a day without any (it still costs
-            # its subscription)
-            shares = [r.amountOfEnergy / energy if energy else 1 / len(hourly) for r in hourly]
-            if not any(r.price for r in hourly):
-                for r, share in zip(hourly, shares, strict=True):
-                    r.price = daily.price * share
-            if not any(r.volumeOfEnergy for r in hourly):
-                for r, share in zip(hourly, shares, strict=True):
-                    r.volumeOfEnergy = daily.volumeOfEnergy * share
-            result.extend(hourly)
+            result.extend(_priced_hours([(daily, hourly)], offpeak))
+        result.extend(_settle_run(run, offpeak))
         return result
 
     async def _insert_monthly_statistics(
@@ -907,33 +906,114 @@ class GdbCoordinator(DataUpdateCoordinator[dict[str, TotalUsageRead]]):
         )
 
 
-def _split_peak_offpeak(day: date, daily: DailyUsageRead, hourly: list[DailyUsageRead]) -> None:
+def _kwh(reads: list[DailyUsageRead]) -> float:
+    return sum(r.amountOfEnergy for r in reads)
+
+
+def _adds_up(hourly: float, daily: float, tolerance: float) -> bool:
+    """Tell whether hours adding up to `hourly` kWh agree with a daily read."""
+    return abs(hourly - daily) <= tolerance * daily + 0.05
+
+
+def _days_label(days: list[DayHours]) -> str:
+    first, last = days[0][0].date.date(), days[-1][0].date.date()
+    return str(first) if first == last else f"{first} to {last}"
+
+
+def _settle_run(run: list[DayHours], offpeak: OffPeakTimes | None) -> list[DailyUsageRead]:
+    """Reads of consecutive days whose hours miss their own daily read.
+
+    When a meter reading is missing, Life spreads what the meter counted
+    evenly over the days between the readings around it, while the load
+    curve keeps each day's own consumption: the days miss their daily reads
+    by opposite amounts, and the run adds up as a whole. Its hours are then
+    kept, the energy cost of the run following them and each day keeping
+    its own subscription. Otherwise each day keeps its daily read.
+    """
+    if not run:
+        return []
+    hourly = sum(_kwh(hours) for _, hours in run)
+    daily = _kwh([d for d, _ in run])
+    if (
+        len(run) > 1
+        and len({d.isHphc for d, _ in run}) == 1
+        and _adds_up(hourly, daily, RUN_TOLERANCE)
+    ):
+        _LOGGER.warning(
+            "Hourly reads of %s add up to %.3f kWh like their daily reads, but not "
+            "day by day (Life spread the days evenly): keeping the hourly reads",
+            _days_label(run),
+            hourly,
+        )
+        return _priced_hours(run, offpeak)
+    for daily_read, hours in run:
+        _LOGGER.warning(
+            "Hourly reads of %s add up to %.3f kWh, daily read says %.3f: keeping the daily read",
+            daily_read.date.date(),
+            _kwh(hours),
+            daily_read.amountOfEnergy,
+        )
+    return [d for d, _ in run]
+
+
+def _priced_hours(days: list[DayHours], offpeak: OffPeakTimes | None) -> list[DailyUsageRead]:
+    """Price the hours of one day, or of a run of days, from their daily reads."""
+    hours = [r for _, day_hours in days for r in day_hours]
+    if days[0][0].isHphc and offpeak is not None:
+        _split_peak_offpeak(days)
+        return hours
+    # The hours carry no cost, nor any gas volume: spread the energy cost and
+    # the volume by consumption, or evenly over hours without any. Each day
+    # keeps its own subscription, which a day without consumption still costs
+    energy = _kwh(hours)
+    if not any(r.price for r in hours):
+        energy_price = sum(d.price - d.contractPrice for d, _ in days)
+        for daily, day_hours in days:
+            day_energy = _kwh(day_hours)
+            for r in day_hours:
+                share = r.amountOfEnergy / energy if energy else 1 / len(hours)
+                day_share = r.amountOfEnergy / day_energy if day_energy else 1 / len(day_hours)
+                r.price = energy_price * share + daily.contractPrice * day_share
+    if not any(r.volumeOfEnergy for r in hours):
+        volume = sum(d.volumeOfEnergy for d, _ in days)
+        for r in hours:
+            r.volumeOfEnergy = volume * (r.amountOfEnergy / energy if energy else 1 / len(hours))
+    return hours
+
+
+def _split_peak_offpeak(days: list[DayHours]) -> None:
     """Price each hour at its own peak / off-peak rate.
 
     The hours are already split by the contract's off-peak ranges; that split
-    must match the daily one. Each period's daily cost is then spread over
-    its own kWh, and the subscription evenly over the hours, so that the day
-    adds up exactly to the daily read.
+    must match the daily one. Each period's cost is then spread over its own
+    kWh, across the days given, and each day's subscription evenly over its
+    hours, so that the hours add up exactly to the daily reads.
     """
-    offpeak_energy = sum(r.consumptionHc for r in hourly)
-    if abs(offpeak_energy - daily.consumptionHc) > 0.1 * daily.consumptionHc + 0.1:
+    hours = [r for _, day_hours in days for r in day_hours]
+    energy = _kwh([d for d, _ in days])
+    daily_offpeak = sum(d.consumptionHc for d, _ in days)
+    offpeak_energy = sum(r.consumptionHc for r in hours)
+    if abs(offpeak_energy - daily_offpeak) > 0.1 * daily_offpeak + 0.1:
         _LOGGER.warning(
             "Off-peak hours of %s add up to %.3f kWh, daily read says %.3f: "
             "splitting each hour by the daily ratio",
-            day,
+            _days_label(days),
             offpeak_energy,
-            daily.consumptionHc,
+            daily_offpeak,
         )
-        share = daily.consumptionHc / daily.amountOfEnergy if daily.amountOfEnergy else 0.0
-        for r in hourly:
+        share = daily_offpeak / energy if energy else 0.0
+        for r in hours:
             r.consumptionHc = r.amountOfEnergy * share
             r.consumptionHp = r.amountOfEnergy - r.consumptionHc
-    peak_energy = sum(r.consumptionHp for r in hourly)
-    offpeak_energy = sum(r.consumptionHc for r in hourly)
-    subscription = daily.contractPrice / len(hourly)
-    for r in hourly:
-        r.isHphc = True
-        r.priceHp = daily.priceHp * r.consumptionHp / peak_energy if peak_energy else 0.0
-        r.priceHc = daily.priceHc * r.consumptionHc / offpeak_energy if offpeak_energy else 0.0
-        r.contractPrice = subscription
-        r.price = r.priceHp + r.priceHc + subscription
+    peak_energy = sum(r.consumptionHp for r in hours)
+    offpeak_energy = sum(r.consumptionHc for r in hours)
+    peak_price = sum(d.priceHp for d, _ in days)
+    offpeak_price = sum(d.priceHc for d, _ in days)
+    for daily, day_hours in days:
+        subscription = daily.contractPrice / len(day_hours)
+        for r in day_hours:
+            r.isHphc = True
+            r.priceHp = peak_price * r.consumptionHp / peak_energy if peak_energy else 0.0
+            r.priceHc = offpeak_price * r.consumptionHc / offpeak_energy if offpeak_energy else 0.0
+            r.contractPrice = subscription
+            r.price = r.priceHp + r.priceHc + subscription

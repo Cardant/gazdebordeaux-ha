@@ -713,6 +713,8 @@ class FakeApi(Gazdebordeaux):
         self.hourly_days: list[date] = []
         # Last day with a load curve; later days answer without points
         self.hourly_until = self.last_day
+        # Power of a day's load curve in kW, 0.5 (12 kWh a day) by default
+        self.curve_kw: dict[date, float] = {}
 
     async def async_login(self) -> None:
         return None
@@ -756,7 +758,7 @@ class FakeApi(Gazdebordeaux):
         midnight = datetime(day.year, day.month, day.day)
         return {
             (midnight + timedelta(minutes=30 * i)).strftime("%Y-%m-%d %H:%M:%S"): {
-                "kwh": 0.5,
+                "kwh": self.curve_kw.get(day, 0.5),
                 "price": 0,
                 "volumeOfEnergy": 0,
             }
@@ -1156,6 +1158,182 @@ async def test_the_remainder_on_the_1st_splits_peak_and_offpeak_too(hass: HomeAs
     # September's figure, then October's remainder on the 1st and its days
     assert [round(r["state"], 3) for r in hc] == [208, 16, 0, 4, 5]
     assert hc[-1]["sum"] == pytest.approx(208 + 25)
+
+
+# ---------- days Life spreads evenly ---------------------------------------
+
+
+def _consecutive_days(api: FakeApi, count: int) -> list[date]:
+    """The last `count` consecutive 24-hour days Life has published."""
+    last = api.last_day
+    while any(_hours_in(last - timedelta(days=i)) != 24 for i in range(count)):
+        last -= timedelta(days=1)
+    return [last - timedelta(days=i) for i in reversed(range(count))]
+
+
+def _day_pair(api: FakeApi) -> tuple[date, date]:
+    """The last two consecutive 24-hour days Life has published."""
+    first, second = _consecutive_days(api, 2)
+    return first, second
+
+
+def _day_total(rows: list[dict], day: date) -> float:
+    return sum(r["state"] for r in _days(rows)[day])
+
+
+async def _assert_spread_days_hourly(hass: HomeAssistant, first: date, second: date) -> None:
+    consumption = await _all_rows(hass, CONSUMPTION)
+    days = _days(consumption)
+    assert len(days[first]) == len(days[second]) == 24
+    # The curve's 15 and 9 kWh, not Life's 12 and 12
+    assert _day_total(consumption, first) == pytest.approx(15.0)
+    assert _day_total(consumption, second) == pytest.approx(9.0)
+    offpeak = await _all_rows(hass, HC)
+    assert _day_total(offpeak, first) == pytest.approx(5.0)
+    assert _day_total(offpeak, second) == pytest.approx(3.0)
+    # Each kWh at its period's rate, each day with its own subscription
+    cost = await _all_rows(hass, COST)
+    assert _day_total(cost, first) == pytest.approx(10 * P_HP + 5 * P_HC + SUBSCRIPTION)
+    assert _day_total(cost, second) == pytest.approx(6 * P_HP + 3 * P_HC + SUBSCRIPTION)
+
+
+async def test_evenly_spread_days_keep_their_hours(hass: HomeAssistant) -> None:
+    # A missing meter reading: Life gives two days the same 12 kWh, while the
+    # load curve says 15 and 9. Each day misses its daily read by 25 %, but
+    # the two add up to the 24 kWh of their daily reads.
+    api = FakeApi(hourly_start=datetime.now(PARIS).date() - timedelta(days=10), offpeak=OFFPEAK)
+    first, second = _day_pair(api)
+    api.curve_kw = {first: 0.625, second: 0.375}
+    await _fake_coordinator(hass, api)._insert_statistics("electricity", ELEC)
+
+    await _assert_spread_days_hourly(hass, first, second)
+    # The running totals stay Life's
+    days = _day_count(api)
+    assert (await _all_rows(hass, CONSUMPTION))[-1]["sum"] == pytest.approx(12.0 * days)
+    assert (await _all_rows(hass, HC))[-1]["sum"] == pytest.approx(4.0 * days)
+    assert (await _all_rows(hass, COST))[-1]["sum"] == pytest.approx(HPHC_DAY_PRICE * days)
+
+
+@pytest.mark.parametrize("subscription", [0.0, 0.52])
+async def test_evenly_spread_base_days_keep_their_hours(
+    hass: HomeAssistant, subscription: float
+) -> None:
+    # Without peak and off-peak, the energy cost of the days follows their
+    # hours, and each day keeps its subscription when Life tells it apart
+    api = FakeApi(hourly_start=datetime.now(PARIS).date() - timedelta(days=10))
+    first, second = _day_pair(api)
+    api.curve_kw = {first: 0.625, second: 0.375}
+    payload = api.daily_payload
+
+    def with_subscription(day: date) -> dict[str, Any]:
+        return {**payload(day), "contractPrice": subscription}
+
+    api.daily_payload = with_subscription  # type: ignore[method-assign]
+    await _fake_coordinator(hass, api)._insert_statistics("electricity", ELEC)
+
+    consumption = await _all_rows(hass, CONSUMPTION)
+    assert len(_days(consumption)[first]) == 24
+    assert _day_total(consumption, first) == pytest.approx(15.0)
+    assert _day_total(consumption, second) == pytest.approx(9.0)
+    cost = await _all_rows(hass, COST)
+    energy_cost = 2 * (DAY_PRICE - subscription)
+    assert _day_total(cost, first) == pytest.approx(energy_cost * 15 / 24 + subscription)
+    assert _day_total(cost, second) == pytest.approx(energy_cost * 9 / 24 + subscription)
+
+
+async def test_evenly_spread_days_published_together(hass: HomeAssistant) -> None:
+    api = FakeApi(hourly_start=datetime.now(PARIS).date() - timedelta(days=10), offpeak=OFFPEAK)
+    first, second = _day_pair(api)
+    api.curve_kw = {first: 0.625, second: 0.375}
+    api.last_day = api.hourly_until = first - timedelta(days=1)
+    coordinator = _fake_coordinator(hass, api)
+    await coordinator._insert_statistics("electricity", ELEC)
+    await async_wait_recording_done(hass)
+
+    # Life publishes both days at once, as it did on 2026-12-08
+    api.last_day = api.hourly_until = second
+    await coordinator._insert_statistics("electricity", ELEC)
+
+    await _assert_spread_days_hourly(hass, first, second)
+    consumption = await _all_rows(hass, CONSUMPTION)
+    assert consumption[-1]["sum"] == pytest.approx(12.0 * _day_count(api))
+
+
+async def test_a_spread_run_right_after_another(hass: HomeAssistant) -> None:
+    # The last day of a spread run misses its own daily read: the next update
+    # must not weigh it again, alone or with the next days, here a second
+    # spread run that adds up on its own
+    api = FakeApi(hourly_start=datetime.now(PARIS).date() - timedelta(days=10), offpeak=OFFPEAK)
+    first, second, third, fourth = _consecutive_days(api, 4)
+    api.curve_kw = {first: 0.625, second: 0.375, third: 0.625, fourth: 0.375}
+    api.last_day = api.hourly_until = second
+    coordinator = _fake_coordinator(hass, api)
+    await coordinator._insert_statistics("electricity", ELEC)
+    # Written, or the next update would import everything again
+    await async_wait_recording_done(hass)
+
+    api.last_day = api.hourly_until = fourth
+    api.hourly_days.clear()
+    await coordinator._insert_statistics("electricity", ELEC)
+
+    await _assert_spread_days_hourly(hass, first, second)
+    await _assert_spread_days_hourly(hass, third, fourth)
+    assert api.hourly_days == [third, fourth]
+
+
+async def test_a_day_off_waits_for_the_next_curve(hass: HomeAssistant, monkeypatch) -> None:
+    # The first day misses its daily read and the next day's curve is not
+    # out yet: stop before the first day rather than settle it alone
+    monkeypatch.setattr(coordinator_module, "HOURLY_GRACE_DAYS", 10)
+    api = FakeApi(hourly_start=datetime.now(PARIS).date() - timedelta(days=10), offpeak=OFFPEAK)
+    first, second = _day_pair(api)
+    api.curve_kw = {first: 0.625, second: 0.375}
+    api.last_day = second
+    api.hourly_until = first
+    coordinator = _fake_coordinator(hass, api)
+    await coordinator._insert_statistics("electricity", ELEC)
+    assert max(_days(await _all_rows(hass, CONSUMPTION))) == first - timedelta(days=1)
+
+    api.hourly_until = second
+    await coordinator._insert_statistics("electricity", ELEC)
+
+    await _assert_spread_days_hourly(hass, first, second)
+
+
+@pytest.mark.parametrize(
+    "second_kw",
+    [
+        0.625,  # both days 25 % over: 30 kWh for 24
+        0.4,  # 15 and 9.6 kWh: 2.5 % over 24, too far for an even spread
+    ],
+)
+async def test_days_off_that_do_not_add_up_keep_their_daily_reads(
+    hass: HomeAssistant, second_kw: float
+) -> None:
+    api = FakeApi(hourly_start=datetime.now(PARIS).date() - timedelta(days=10), offpeak=OFFPEAK)
+    first, second = _day_pair(api)
+    api.curve_kw = {first: 0.625, second: second_kw}
+    await _fake_coordinator(hass, api)._insert_statistics("electricity", ELEC)
+
+    consumption = await _all_rows(hass, CONSUMPTION)
+    days = _days(consumption)
+    assert len(days[first]) == len(days[second]) == 1
+    assert _day_total(consumption, first) == pytest.approx(12.0)
+    assert _day_total(consumption, second) == pytest.approx(12.0)
+
+
+async def test_a_lone_day_off_keeps_its_daily_read(hass: HomeAssistant) -> None:
+    api = FakeApi(hourly_start=datetime.now(PARIS).date() - timedelta(days=10), offpeak=OFFPEAK)
+    first, second = _day_pair(api)
+    api.curve_kw = {first: 0.625}
+    await _fake_coordinator(hass, api)._insert_statistics("electricity", ELEC)
+
+    consumption = await _all_rows(hass, CONSUMPTION)
+    days = _days(consumption)
+    assert len(days[first]) == 1
+    assert _day_total(consumption, first) == pytest.approx(12.0)
+    assert len(days[second]) == 24
+    assert _day_total(consumption, second) == pytest.approx(12.0)
 
 
 # ---------- update pace ----------------------------------------------------
